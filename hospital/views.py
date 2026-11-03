@@ -15,18 +15,20 @@ from .forms import UnidentifiedPatientForm
 from matching.models import MatchResult
 from notifications.models import Notification
 
+# ---------------- Custom Decorator For Hospital views with 2 checks (RBAC) ----------------
 
-def hospital_required(view_func):
+def hospital_required(view_func): # # view_func is a parameter representing the original Django view function that we put the decorator on top of. So,view_func holds the actual web page code that should only be executed if the both checks are passed
     """Decorator to restrict view to hospital staff only."""
-    @wraps(view_func)
-    @login_required
+    @login_required # Check 1 :
+    @wraps(view_func) # Identity Preservation : Preserving MetaData (like __name__, __doc__, __module__): it copies metadata from view_func onto wrapper first. Without this, Django sees every decorated view as wrapper — which can cause confusing error messages and makes stack traces much harder to read when something breaks.
     def wrapper(request, *args, **kwargs):
-        if request.user.role != 'HOSPITAL':
+        if request.user.role != 'HOSPITAL': # Check 2:
             messages.error(request, "Access denied. This section is for hospital staff only.")
             return redirect('dashboard')
         return view_func(request, *args, **kwargs)
     return wrapper
 
+# ---------------------- Hospital Views ----------------------------------------------------------
 
 @hospital_required
 def dashboard(request):
@@ -108,13 +110,17 @@ def reject_match(request, pk):
 
 @hospital_required
 def mark_identified(request, pk):
-    """Mark a patient as identified (resolved)."""
     patient = get_object_or_404(UnidentifiedPatient, pk=pk, linked_hospital=request.user)
 
     if request.method == 'POST':
         patient.status = 'IDENTIFIED'
         patient.save()
-        messages.success(request, f"Patient marked as identified. Record moved to resolved section.")
+
+        # delete all match results for this patient — identified, no longer needs matching
+        from matching.models import MatchResult
+        MatchResult.objects.filter(unidentified_patient=patient).delete()
+
+        messages.success(request, "Patient marked as identified. Record moved to resolved section.")
         return redirect('hospital:resolved_patients')
 
     return render(request, 'hospital/confirm_identify.html', {'patient': patient})
@@ -126,16 +132,22 @@ def resolved_patients(request):
     View all identified patients.
     Has a simple name search filter so hospital can find a specific resolved patient.
     """
+    # retrieve only records belonging to the current hospital that have been resolved
     patients = UnidentifiedPatient.objects.filter(
         linked_hospital=request.user, status='IDENTIFIED'
     )
 
-    # simple name filter - just checks estimated_name contains the query
-    query = request.GET.get('q', '').strip()
-    if query:
+    query = request.GET.get('q', '').strip() # bringing {'q':...}, that value typed by user in the input field of the form;which defaults to '' if empty-no name typed
+    show_unnamed = request.GET.get('unnamed', '') # when unknown patients button is clicked our hardcoded url in <a> tag runs and we get the 1 value here(since .../?unnamed=1) - indicating we need to show all patients with empty str names stored in DB
+
+    if show_unnamed: # '1' is truthy value, so we got the indication then filter..if '' empty str then this if would be false & no filter for this
+        # filter only patients with no name stored
+        patients = patients.filter(estimated_name='')
+    elif query: # else: bring the name and see if that matches
         patients = patients.filter(estimated_name__icontains=query)
 
     return render(request, 'hospital/resolved_patients.html', {
         'patients': patients,
-        'query': query,
+        'query': query, # Sent back the typed name value to HTML context to Preserve user input in search box on reload
+        'show_unnamed': show_unnamed, # passed back to the template, turning the button solid yellow or toggle btw
     })
